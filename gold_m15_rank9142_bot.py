@@ -7,12 +7,13 @@ import logging
 import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
-from requests.adapters import HTTPAdapter
 import numpy as np
 import pandas as pd
+import yfinance as yf
 
 # ==============================================================================
-# Gold M15 Telegram Signal Bot | Strategy rank_idx 9142 (EMA 5 / 15, ATR 7)
+# Gold M15 Telegram Signal Bot | Yahoo Finance Only (yfinance)
+# Strategy rank_idx 9142 (EMA 5 / 15, ATR 7)
 # SL: 1.0 * ATR(7) | TP: 2.2 * ATR(7) | Max Hold: 10 candles (15M = 150 min)
 # ==============================================================================
 
@@ -28,18 +29,11 @@ logger = logging.getLogger("gold_m15_9142")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip() or "PUT_TELEGRAM_BOT_TOKEN_HERE"
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip() or "PUT_TELEGRAM_CHAT_ID_HERE"
 
-_DEFAULT_TD_KEYS = [
-    "3db4b82facc84c5a84dd9abc262a5acb",
-    "5d43d790ef114a7994876c0829e9fe4a",
-    "5c929836e14d412182bbc5fce8f61b70",
-]
-_env_td_keys = [k.strip() for k in os.environ.get("TWELVE_DATA_KEYS", "").split(",") if k.strip()]
-TWELVE_DATA_KEYS = _env_td_keys if _env_td_keys else _DEFAULT_TD_KEYS
-
-SYMBOL = "XAU/USD"
-INTERVAL = "15min"
+DISPLAY_SYMBOL = "XAU/USD"
+YF_SYMBOLS = ["GC=F", "XAUUSD=X"]
+YF_INTERVAL = "15m"
+YF_PERIOD = "5d"
 TF_SECONDS = 900
-OUTPUTSIZE = 120
 POLL_INTERVAL_SECONDS = 15
 PRICE_DECIMALS = 2
 
@@ -128,115 +122,65 @@ def save_state(state):
         logger.warning("تعذر حفظ ملف الحالة: %s", exc)
 
 
-class TwelveDataRotator:
-    def __init__(self, keys):
-        self.keys = [k.strip() for k in keys if k and k.strip()]
-        self.index = 0
-        self.cooldowns = {i: 0.0 for i in range(len(self.keys))}
-        self.session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
-        self.session.mount("https://", adapter)
+def _normalize_yf_dataframe(raw_df):
+    if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
+        return None
 
-    def fetch_m15_candles(self, symbol=SYMBOL, outputsize=OUTPUTSIZE):
-        if not self.keys:
-            raise RuntimeError("لا توجد مفاتيح Twelve Data مضافة.")
+    df = raw_df.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [str(col[0]).strip().lower() for col in df.columns]
+    else:
+        df.columns = [str(col).strip().lower() for col in df.columns]
 
-        now_mono = time.monotonic()
-        last_err = "تعذر جلب شموع الذهب من Twelve Data."
+    req_cols = {"open", "high", "low", "close"}
+    if not req_cols.issubset(df.columns):
+        return None
 
-        for _ in range(len(self.keys)):
-            idx = self.index
-            self.index = (self.index + 1) % len(self.keys)
-            if now_mono < self.cooldowns.get(idx, 0.0):
-                continue
+    idx = df.index
+    dt_series = pd.to_datetime(idx, utc=True, errors="coerce")
+    df["dt_utc"] = dt_series
 
-            key = self.keys[idx]
-            try:
-                resp = self.session.get(
-                    "https://api.twelvedata.com/time_series",
-                    params={
-                        "symbol": symbol,
-                        "interval": INTERVAL,
-                        "outputsize": outputsize,
-                        "timezone": "UTC",
-                    },
-                    headers={"Authorization": "apikey " + key},
-                    timeout=(5, 10),
-                )
-            except requests.RequestException as exc:
-                last_err = f"خطأ في الاتصال بالمزود (مفتاح #{idx + 1}): {exc}"
-                logger.warning(last_err)
-                continue
+    for c in ("open", "high", "low", "close"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
 
-            if resp.status_code == 429:
-                self.cooldowns[idx] = time.monotonic() + 65.0
-                last_err = f"تم الوصول لحد الطلبات على المفتاح #{idx + 1} (HTTP 429)."
-                logger.warning(last_err)
-                continue
+    df = df.dropna(subset=["open", "high", "low", "close", "dt_utc"]).copy()
+    if df.empty:
+        return None
 
-            if resp.status_code in (401, 403):
-                self.cooldowns[idx] = time.monotonic() + 300.0
-                last_err = f"رفض صلاحية المفتاح #{idx + 1} (HTTP {resp.status_code})."
-                logger.warning(last_err)
-                continue
+    df["open_ts"] = (df["dt_utc"].astype("int64") // 10**9).astype(int)
+    df = df.sort_values("open_ts").drop_duplicates(subset=["open_ts"], keep="last").reset_index(drop=True)
 
-            if resp.status_code != 200:
-                last_err = f"استجابة غير متوقعة من المزود (HTTP {resp.status_code})."
-                logger.warning(last_err)
-                continue
+    # استبعاد الشمعة الحالية غير المغلقة
+    now_ts = int(time.time())
+    latest_closed_open_ts = ((now_ts // TF_SECONDS) - 1) * TF_SECONDS
+    closed_df = df[df["open_ts"] <= latest_closed_open_ts].copy().reset_index(drop=True)
+    return closed_df
 
-            try:
-                payload = resp.json()
-            except ValueError:
-                last_err = "رد المزود ليس بصيغة JSON صحيحة."
-                continue
 
-            if not isinstance(payload, dict) or str(payload.get("status", "")).lower() == "error":
-                msg = payload.get("message", "خطأ من المزود") if isinstance(payload, dict) else "رد غير صالح"
-                if "limit" in str(msg).lower() or "credit" in str(msg).lower():
-                    self.cooldowns[idx] = time.monotonic() + 65.0
-                last_err = f"تنبيه من المزود (مفتاح #{idx + 1}): {msg}"
-                logger.warning(last_err)
-                continue
+def fetch_yahoo_m15_candles(symbols=None, period=YF_PERIOD, interval=YF_INTERVAL):
+    """جلب شموع الذهب 15 دقيقة مجاناً من Yahoo Finance عبر yfinance فقط."""
+    target_symbols = symbols or YF_SYMBOLS
+    last_err = "تعذر جلب شموع الذهب من Yahoo Finance."
 
-            values = payload.get("values")
-            if not isinstance(values, list) or len(values) < 30:
-                last_err = "عدد الشموع المستلمة غير كافٍ."
-                continue
+    for sym in target_symbols:
+        try:
+            raw_df = yf.download(
+                tickers=sym,
+                period=period,
+                interval=interval,
+                progress=False,
+                auto_adjust=False,
+                threads=False,
+            )
+            closed_df = _normalize_yf_dataframe(raw_df)
+            if closed_df is not None and len(closed_df) >= 25:
+                return closed_df, sym
+            last_err = f"عدد الشموع غير كافٍ من Yahoo Finance للرمز {sym}."
+        except Exception as exc:
+            last_err = f"خطأ أثناء جلب البيانات من Yahoo Finance للرمز {sym}: {exc}"
+            logger.warning(last_err)
 
-            df = self._parse_df(values)
-            if df is None or len(df) < 25:
-                last_err = "تعذر تحليل بيانات الشموع بشكل سليم."
-                continue
-
-            return df
-
-        raise RuntimeError(last_err)
-
-    @staticmethod
-    def _parse_df(values):
-        rows = [r for r in values if isinstance(r, dict)]
-        df = pd.DataFrame(rows)
-        req_cols = {"datetime", "open", "high", "low", "close"}
-        if not req_cols.issubset(df.columns):
-            return None
-
-        for c in ("open", "high", "low", "close"):
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-
-        df["dt_utc"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
-        df = df.dropna(subset=["open", "high", "low", "close", "dt_utc"]).copy()
-        if df.empty:
-            return None
-
-        df["open_ts"] = (df["dt_utc"].astype("int64") // 10**9).astype(int)
-        df = df.sort_values("open_ts").drop_duplicates(subset=["open_ts"], keep="last").reset_index(drop=True)
-
-        # استبعاد الشمعة الحالية غير المغلقة
-        now_ts = int(time.time())
-        latest_closed_open_ts = ((now_ts // TF_SECONDS) - 1) * TF_SECONDS
-        closed_df = df[df["open_ts"] <= latest_closed_open_ts].copy().reset_index(drop=True)
-        return closed_df
+    raise RuntimeError(last_err)
 
 
 def compute_indicators(df):
@@ -262,7 +206,7 @@ def compute_indicators(df):
     return out
 
 
-def evaluate_rank_9142_signal(df):
+def evaluate_rank_9142_signal(df, yf_symbol="GC=F"):
     """
     تقييم استراتيجية rank_idx 9142 على آخر شمعة M15 مغلقة:
     - تقاطع EMA(5) فوق EMA(15) مع إغلاق الشمعة فوق EMA(15) => BUY (CALL)
@@ -288,9 +232,7 @@ def evaluate_rank_9142_signal(df):
     sl_dist = SL_ATR_MULT * atr_curr
     tp_dist = TP_ATR_MULT * atr_curr
 
-    # إشارة شراء عند اختراق/تقاطع EMA(5) صعوداً فوق EMA(15)
     bullish_cross = (ef_prev <= es_prev) and (ef_curr > es_curr) and (close_curr > es_curr)
-    # إشارة بيع عند اختراق/تقاطع EMA(5) هبوطاً تحت EMA(15)
     bearish_cross = (ef_prev >= es_prev) and (ef_curr < es_curr) and (close_curr < es_curr)
 
     if bullish_cross:
@@ -299,6 +241,7 @@ def evaluate_rank_9142_signal(df):
         tp = entry + tp_dist
         return {
             "side": "BUY",
+            "yf_symbol": yf_symbol,
             "candle_ts": int(curr["open_ts"]),
             "candle_dt_utc": str(curr["dt_utc"]),
             "entry": round(entry, PRICE_DECIMALS),
@@ -317,6 +260,7 @@ def evaluate_rank_9142_signal(df):
         tp = entry - tp_dist
         return {
             "side": "SELL",
+            "yf_symbol": yf_symbol,
             "candle_ts": int(curr["open_ts"]),
             "candle_dt_utc": str(curr["dt_utc"]),
             "entry": round(entry, PRICE_DECIMALS),
@@ -392,7 +336,7 @@ def update_open_trade_tracking(state, df, telegram_sender):
                 icon = "⏱️"
 
             msg = (
-                f"{icon} <b>إغلاق صفقة تجريبية — {SYMBOL} (M15 | 9142)</b>\\n"
+                f"{icon} <b>إغلاق صفقة تجريبية — {DISPLAY_SYMBOL} (Yahoo | M15 | 9142)</b>\\n"
                 f"• الاتجاه: <b>{side}</b>\\n"
                 f"• النتيجة: <b>{outcome}</b>\\n"
                 f"• الدخول: <code>{fmt_price(entry)}</code> | الخروج: <code>{fmt_price(exit_price)}</code>\\n"
@@ -450,7 +394,8 @@ def format_signal_message(sig):
     arrow = "🟢" if sig["side"] == "BUY" else "🔴"
     return (
         f"{arrow} <b>إشارة ذهب M15 — استراتيجية rank_idx 9142</b>\\n"
-        f"• الزوج: <b>{SYMBOL}</b> | الفريم: <b>15M</b>\\n"
+        f"• المصدر: <b>Yahoo Finance ({sig.get('yf_symbol', 'GC=F')})</b>\\n"
+        f"• الزوج: <b>{DISPLAY_SYMBOL}</b> | الفريم: <b>15M</b>\\n"
         f"• الاتجاه: <b>{side_ar}</b>\\n"
         f"• سعر الدخول: <code>{fmt_price(sig['entry'])}</code>\\n"
         f"• وقف الخسارة (SL 1.0 ATR): <code>{fmt_price(sig['sl'])}</code>\\n"
@@ -462,9 +407,8 @@ def format_signal_message(sig):
 
 
 def run_bot():
-    logger.info("تشغيل بوت الذهب M15 (rank_idx 9142 | EMA 5/15 | ATR 7 | SL 1.0 | TP 2.2 | Hold 10)...")
+    logger.info("تشغيل بوت الذهب M15 (Yahoo Finance فقط | rank_idx 9142 | EMA 5/15 | ATR 7 | SL 1.0 | TP 2.2 | Hold 10)...")
     state = load_state()
-    rotator = TwelveDataRotator(TWELVE_DATA_KEYS)
     notifier = TelegramNotifier(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 
     while True:
@@ -475,12 +419,12 @@ def run_bot():
                 time.sleep(POLL_INTERVAL_SECONDS)
                 continue
 
-            raw_df = rotator.fetch_m15_candles(symbol=SYMBOL, outputsize=OUTPUTSIZE)
+            raw_df, active_sym = fetch_yahoo_m15_candles()
             df = compute_indicators(raw_df)
 
             update_open_trade_tracking(state, df, notifier.send)
 
-            sig = evaluate_rank_9142_signal(df)
+            sig = evaluate_rank_9142_signal(df, yf_symbol=active_sym)
             if sig is not None:
                 c_ts = int(sig["candle_ts"])
                 if c_ts > int(state.get("last_signal_candle_ts", 0)):
@@ -504,4 +448,11 @@ if __name__ == "__main__":
     run_bot()
 '''
     f.write(code)
+
+with open("requirements.txt", "w", encoding="utf-8") as rf:
+    rf.write("requests\nnumpy\npandas\nyfinance\ntzdata\n")
+
+import py_compile
+py_compile.compile("gold_m15_rank9142_bot.py", doraise=True)
+print("Updated successfully!")
 
