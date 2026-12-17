@@ -1,3 +1,6 @@
+with open("requirements.txt", "w", encoding="utf-8") as rf:
+    rf.write("requests\nnumpy\npandas\nyfinance\ntzdata\n")
+
 with open("gold_m15_rank9142_bot.py", "w", encoding="utf-8") as f:
     code = '''import os
 import time
@@ -23,9 +26,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("gold_m15_9142")
 
-# ------------------------------------------------------------------------------
-# 1. Configuration (يمكن وضع القيم في متغيرات البيئة أو تعديلها مباشرة هنا)
-# ------------------------------------------------------------------------------
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip() or "PUT_TELEGRAM_BOT_TOKEN_HERE"
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip() or "PUT_TELEGRAM_CHAT_ID_HERE"
 
@@ -37,7 +37,6 @@ TF_SECONDS = 900
 POLL_INTERVAL_SECONDS = 15
 PRICE_DECIMALS = 2
 
-# Strategy rank_idx 9142 parameters
 EMA_FAST = 5
 EMA_SLOW = 15
 ATR_PERIOD = 7
@@ -45,7 +44,6 @@ SL_ATR_MULT = 1.0
 TP_ATR_MULT = 2.2
 MAX_HOLD_CANDLES = 10
 
-# Optional trading hours filter (10:00 AM - 10:00 PM Gaza time, Mon-Fri)
 ENFORCE_TRADING_HOURS = True
 TRADING_START_HOUR = 10
 TRADING_END_HOUR = 22
@@ -150,7 +148,6 @@ def _normalize_yf_dataframe(raw_df):
     df["open_ts"] = (df["dt_utc"].astype("int64") // 10**9).astype(int)
     df = df.sort_values("open_ts").drop_duplicates(subset=["open_ts"], keep="last").reset_index(drop=True)
 
-    # استبعاد الشمعة الحالية غير المغلقة
     now_ts = int(time.time())
     latest_closed_open_ts = ((now_ts // TF_SECONDS) - 1) * TF_SECONDS
     closed_df = df[df["open_ts"] <= latest_closed_open_ts].copy().reset_index(drop=True)
@@ -158,7 +155,6 @@ def _normalize_yf_dataframe(raw_df):
 
 
 def fetch_yahoo_m15_candles(symbols=None, period=YF_PERIOD, interval=YF_INTERVAL):
-    """جلب شموع الذهب 15 دقيقة مجاناً من Yahoo Finance عبر yfinance فقط."""
     target_symbols = symbols or YF_SYMBOLS
     last_err = "تعذر جلب شموع الذهب من Yahoo Finance."
 
@@ -207,12 +203,6 @@ def compute_indicators(df):
 
 
 def evaluate_rank_9142_signal(df, yf_symbol="GC=F"):
-    """
-    تقييم استراتيجية rank_idx 9142 على آخر شمعة M15 مغلقة:
-    - تقاطع EMA(5) فوق EMA(15) مع إغلاق الشمعة فوق EMA(15) => BUY (CALL)
-    - تقاطع EMA(5) تحت EMA(15) مع إغلاق الشمعة تحت EMA(15) => SELL (PUT)
-    - SL = 1.0 * ATR(7) | TP = 2.2 * ATR(7) | max_hold = 10 شموع
-    """
     if len(df) < 3:
         return None
 
@@ -277,7 +267,6 @@ def evaluate_rank_9142_signal(df, yf_symbol="GC=F"):
 
 
 def update_open_trade_tracking(state, df, telegram_sender):
-    """متابعة الصفقة الافتراضية المفتوحة على الديمو (SL / TP / max_hold = 10)."""
     trade = state.get("open_trade")
     if not isinstance(trade, dict) or df.empty:
         return
@@ -336,11 +325,11 @@ def update_open_trade_tracking(state, df, telegram_sender):
                 icon = "⏱️"
 
             msg = (
-                f"{icon} <b>إغلاق صفقة تجريبية — {DISPLAY_SYMBOL} (Yahoo | M15 | 9142)</b>\\n"
-                f"• الاتجاه: <b>{side}</b>\\n"
-                f"• النتيجة: <b>{outcome}</b>\\n"
-                f"• الدخول: <code>{fmt_price(entry)}</code> | الخروج: <code>{fmt_price(exit_price)}</code>\\n"
-                f"• فارق السعر: <code>{pts:+.{PRICE_DECIMALS}f}</code>\\n"
+                f"{icon} <b>إغلاق صفقة تجريبية — {DISPLAY_SYMBOL} (Yahoo | M15 | 9142)</b>\n"
+                f"• الاتجاه: <b>{side}</b>\n"
+                f"• النتيجة: <b>{outcome}</b>\n"
+                f"• الدخول: <code>{fmt_price(entry)}</code> | الخروج: <code>{fmt_price(exit_price)}</code>\n"
+                f"• فارق السعر: <code>{pts:+.{PRICE_DECIMALS}f}</code>\n"
                 f"• مدة الاحتفاظ: <b>{held}</b> / {MAX_HOLD_CANDLES} شموع"
             )
             telegram_sender(msg)
@@ -363,7 +352,7 @@ class TelegramNotifier:
         )
 
     def send(self, text):
-        logger.info("رسالة تنبيه:\\n%s", text.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", ""))
+        logger.info("رسالة تنبيه:\n%s", text.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", ""))
         if not self.enabled:
             logger.warning("تنبيه تيليغرام غير مفعّل بعد: ضع TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID.")
             return False
@@ -393,15 +382,15 @@ def format_signal_message(sig):
     side_ar = "شراء (CALL)" if sig["side"] == "BUY" else "بيع (PUT)"
     arrow = "🟢" if sig["side"] == "BUY" else "🔴"
     return (
-        f"{arrow} <b>إشارة ذهب M15 — استراتيجية rank_idx 9142</b>\\n"
-        f"• المصدر: <b>Yahoo Finance ({sig.get('yf_symbol', 'GC=F')})</b>\\n"
-        f"• الزوج: <b>{DISPLAY_SYMBOL}</b> | الفريم: <b>15M</b>\\n"
-        f"• الاتجاه: <b>{side_ar}</b>\\n"
-        f"• سعر الدخول: <code>{fmt_price(sig['entry'])}</code>\\n"
-        f"• وقف الخسارة (SL 1.0 ATR): <code>{fmt_price(sig['sl'])}</code>\\n"
-        f"• الهدف (TP 2.2 ATR): <code>{fmt_price(sig['tp'])}</code>\\n"
-        f"• المؤشرات: EMA(5)=<code>{fmt_price(sig['ema_fast'])}</code> | EMA(15)=<code>{fmt_price(sig['ema_slow'])}</code> | ATR(7)=<code>{fmt_price(sig['atr'])}</code>\\n"
-        f"• حد الاحتفاظ الأقصى: <b>{sig['max_hold']} شموع</b> (150 دقيقة)\\n"
+        f"{arrow} <b>إشارة ذهب M15 — استراتيجية rank_idx 9142</b>\n"
+        f"• المصدر: <b>Yahoo Finance ({sig.get('yf_symbol', 'GC=F')})</b>\n"
+        f"• الزوج: <b>{DISPLAY_SYMBOL}</b> | الفريم: <b>15M</b>\n"
+        f"• الاتجاه: <b>{side_ar}</b>\n"
+        f"• سعر الدخول: <code>{fmt_price(sig['entry'])}</code>\n"
+        f"• وقف الخسارة (SL 1.0 ATR): <code>{fmt_price(sig['sl'])}</code>\n"
+        f"• الهدف (TP 2.2 ATR): <code>{fmt_price(sig['tp'])}</code>\n"
+        f"• المؤشرات: EMA(5)=<code>{fmt_price(sig['ema_fast'])}</code> | EMA(15)=<code>{fmt_price(sig['ema_slow'])}</code> | ATR(7)=<code>{fmt_price(sig['atr'])}</code>\n"
+        f"• حد الاحتفاظ الأقصى: <b>{sig['max_hold']} شموع</b> (150 دقيقة)\n"
         f"• توقيت غزة: <code>{gaza_time}</code>"
     )
 
@@ -448,11 +437,4 @@ if __name__ == "__main__":
     run_bot()
 '''
     f.write(code)
-
-with open("requirements.txt", "w", encoding="utf-8") as rf:
-    rf.write("requests\nnumpy\npandas\nyfinance\ntzdata\n")
-
-import py_compile
-py_compile.compile("gold_m15_rank9142_bot.py", doraise=True)
-print("Updated successfully!")
 
