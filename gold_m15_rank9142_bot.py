@@ -17,6 +17,9 @@ SL_ATR = 1.0
 TP_ATR = 2.2
 MAX_HOLD = 10
 
+# وضع الاختبار السريع: عند جعله "1" يرسل رسالة اختبار فورية دون حفظها كإشارة سابقة
+FORCE_TEST_SIGNAL = os.getenv("FORCE_TEST_SIGNAL", "0").strip() == "1"
+
 
 def get_env_config() -> tuple[str, str]:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -136,6 +139,18 @@ def main() -> None:
         f"Candle={res['candle_time']} | Close={res['price']} | ATR={res['atr']} | "
         f"Diff={res['diff']} | Signal={res['signal']}"
     )
+
+    if FORCE_TEST_SIGNAL:
+        test_msg = (
+            f"<b>Gold XAU/USD M15 — TEST SIGNAL</b>\n"
+            f"<b>Source:</b> {res['symbol']}\n"
+            f"<b>Candle:</b> {res['candle_time']}\n"
+            f"<b>Price:</b> {res['price']}\n"
+            f"<b>ATR:</b> {res['atr']}\n"
+            f"<b>Status:</b> Telegram delivery test OK"
+        )
+        send_telegram_message(token, chat_id, test_msg)
+        return
 
     signal = res["signal"]
     if signal in ("BUY", "SELL"):
