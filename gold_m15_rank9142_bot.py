@@ -17,8 +17,8 @@ SL_ATR = 1.0
 TP_ATR = 2.2
 MAX_HOLD = 10
 
-# مفعل حالياً (True) لإرسال رسالة اختبار فورية والتأكد من وصول الإشعارات
-FORCE_TEST_SIGNAL = True
+# الوضع الطبيعي: لا يرسل إلا عند تحقق إشارة حقيقية جديدة على أحدث شمعة
+FORCE_TEST_SIGNAL = False
 
 
 def get_env_config() -> tuple[str, str]:
