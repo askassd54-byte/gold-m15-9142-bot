@@ -1,8 +1,4 @@
-with open("requirements.txt", "w", encoding="utf-8") as rf:
-    rf.write("requests\nnumpy\npandas\nyfinance\ntzdata\n")
-
-with open("gold_m15_rank9142_bot.py", "w", encoding="utf-8") as f:
-    code = '''import os
+import os
 import time
 import json
 import math
@@ -325,11 +321,16 @@ def update_open_trade_tracking(state, df, telegram_sender):
                 icon = "⏱️"
 
             msg = (
-                f"{icon} <b>إغلاق صفقة تجريبية — {DISPLAY_SYMBOL} (Yahoo | M15 | 9142)</b>\n"
-                f"• الاتجاه: <b>{side}</b>\n"
-                f"• النتيجة: <b>{outcome}</b>\n"
-                f"• الدخول: <code>{fmt_price(entry)}</code> | الخروج: <code>{fmt_price(exit_price)}</code>\n"
-                f"• فارق السعر: <code>{pts:+.{PRICE_DECIMALS}f}</code>\n"
+                f"{icon} <b>إغلاق صفقة تجريبية — {DISPLAY_SYMBOL} (Yahoo | M15 | 9142)</b>
+"
+                f"• الاتجاه: <b>{side}</b>
+"
+                f"• النتيجة: <b>{outcome}</b>
+"
+                f"• الدخول: <code>{fmt_price(entry)}</code> | الخروج: <code>{fmt_price(exit_price)}</code>
+"
+                f"• فارق السعر: <code>{pts:+.{PRICE_DECIMALS}f}</code>
+"
                 f"• مدة الاحتفاظ: <b>{held}</b> / {MAX_HOLD_CANDLES} شموع"
             )
             telegram_sender(msg)
@@ -352,7 +353,8 @@ class TelegramNotifier:
         )
 
     def send(self, text):
-        logger.info("رسالة تنبيه:\n%s", text.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", ""))
+        logger.info("رسالة تنبيه:
+%s", text.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", ""))
         if not self.enabled:
             logger.warning("تنبيه تيليغرام غير مفعّل بعد: ضع TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID.")
             return False
@@ -382,15 +384,24 @@ def format_signal_message(sig):
     side_ar = "شراء (CALL)" if sig["side"] == "BUY" else "بيع (PUT)"
     arrow = "🟢" if sig["side"] == "BUY" else "🔴"
     return (
-        f"{arrow} <b>إشارة ذهب M15 — استراتيجية rank_idx 9142</b>\n"
-        f"• المصدر: <b>Yahoo Finance ({sig.get('yf_symbol', 'GC=F')})</b>\n"
-        f"• الزوج: <b>{DISPLAY_SYMBOL}</b> | الفريم: <b>15M</b>\n"
-        f"• الاتجاه: <b>{side_ar}</b>\n"
-        f"• سعر الدخول: <code>{fmt_price(sig['entry'])}</code>\n"
-        f"• وقف الخسارة (SL 1.0 ATR): <code>{fmt_price(sig['sl'])}</code>\n"
-        f"• الهدف (TP 2.2 ATR): <code>{fmt_price(sig['tp'])}</code>\n"
-        f"• المؤشرات: EMA(5)=<code>{fmt_price(sig['ema_fast'])}</code> | EMA(15)=<code>{fmt_price(sig['ema_slow'])}</code> | ATR(7)=<code>{fmt_price(sig['atr'])}</code>\n"
-        f"• حد الاحتفاظ الأقصى: <b>{sig['max_hold']} شموع</b> (150 دقيقة)\n"
+        f"{arrow} <b>إشارة ذهب M15 — استراتيجية rank_idx 9142</b>
+"
+        f"• المصدر: <b>Yahoo Finance ({sig.get('yf_symbol', 'GC=F')})</b>
+"
+        f"• الزوج: <b>{DISPLAY_SYMBOL}</b> | الفريم: <b>15M</b>
+"
+        f"• الاتجاه: <b>{side_ar}</b>
+"
+        f"• سعر الدخول: <code>{fmt_price(sig['entry'])}</code>
+"
+        f"• وقف الخسارة (SL 1.0 ATR): <code>{fmt_price(sig['sl'])}</code>
+"
+        f"• الهدف (TP 2.2 ATR): <code>{fmt_price(sig['tp'])}</code>
+"
+        f"• المؤشرات: EMA(5)=<code>{fmt_price(sig['ema_fast'])}</code> | EMA(15)=<code>{fmt_price(sig['ema_slow'])}</code> | ATR(7)=<code>{fmt_price(sig['atr'])}</code>
+"
+        f"• حد الاحتفاظ الأقصى: <b>{sig['max_hold']} شموع</b> (150 دقيقة)
+"
         f"• توقيت غزة: <code>{gaza_time}</code>"
     )
 
@@ -435,6 +446,3 @@ def run_bot():
 
 if __name__ == "__main__":
     run_bot()
-'''
-    f.write(code)
-
