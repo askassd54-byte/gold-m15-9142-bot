@@ -17,8 +17,8 @@ SL_ATR = 1.0
 TP_ATR = 2.2
 MAX_HOLD = 10
 
-# وضع الاختبار السريع: عند جعله "1" يرسل رسالة اختبار فورية دون حفظها كإشارة سابقة
-FORCE_TEST_SIGNAL = os.getenv("FORCE_TEST_SIGNAL", "0").strip() == "1"
+# مفعل حالياً (True) لإرسال رسالة اختبار فورية والتأكد من وصول الإشعارات
+FORCE_TEST_SIGNAL = True
 
 
 def get_env_config() -> tuple[str, str]:
