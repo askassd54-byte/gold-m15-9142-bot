@@ -1,6 +1,12 @@
+from __future__ import annotations
+
 import json
 import os
+import sys
+import time
 from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import requests
@@ -16,22 +22,24 @@ ATR_PERIOD = 7
 SL_ATR = 1.0
 TP_ATR = 2.2
 MAX_HOLD = 10
+MIN_CANDLES_TD = 30
+MIN_CANDLES_CALC = 20
 
-# مفتاح Twelve Data المضمّن للتجربة بناءً على طلبك (الأولوية تبقى لمتغيرات البيئة)
+# مفتاح Twelve Data المضمّن للتجربة (الأولوية تبقى لمتغيرات البيئة)
 EMBEDDED_TD_KEY = "5d43d790ef114a7994876c0829e9fe4a"
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-STATE_FILE = Path("state_gold_m15_rank9142.json")
+STATE_FILE = Path(os.getenv("STATE_FILE", "state_gold_m15_rank9142.json"))
 
 
 def get_td_keys() -> list[str]:
     keys: list[str] = []
     env_multi = os.getenv("TWELVEDATA_API_KEYS", "")
-    for k in env_multi.split(","):
-        k = k.strip()
-        if k and k not in keys:
-            keys.append(k)
+    for raw in env_multi.split(","):
+        key = raw.strip()
+        if key and key not in keys:
+            keys.append(key)
 
     for env_name in ("TD_KEY_1", "TD_KEY_2", "TD_KEY_3", "TWELVEDATA_API_KEY"):
         val = os.getenv(env_name, "").strip()
@@ -44,47 +52,113 @@ def get_td_keys() -> list[str]:
     return keys
 
 
+def _safe_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+        return num if np.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_ohlc_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["datetime"] = pd.to_datetime(out["datetime"], utc=True, errors="coerce")
+    for col in ("open", "high", "low", "close"):
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    out = (
+        out.dropna(subset=["datetime", "open", "high", "low", "close"])
+        .drop_duplicates(subset=["datetime"], keep="last")
+        .sort_values("datetime")
+        .reset_index(drop=True)
+    )
+    return out
+
+
 def fetch_twelvedata_m15(outputsize: int = 120) -> tuple[pd.DataFrame | None, str | None]:
+    keys = get_td_keys()
+    if not keys:
+        print("[WARN] No TwelveData API keys configured.")
+        return None, None
+
     url = "https://api.twelvedata.com/time_series"
-    for idx, key in enumerate(get_td_keys(), start=1):
-        params = {
-            "symbol": SYMBOL_TD,
-            "interval": INTERVAL_TD,
-            "outputsize": outputsize,
-            "timezone": "UTC",
-            "apikey": key,
-        }
-        try:
-            resp = requests.get(url, params=params, timeout=20)
-            data = resp.json()
-            if data.get("status") == "ok" and "values" in data:
-                df = pd.DataFrame(data["values"])
-                df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
-                for col in ("open", "high", "low", "close"):
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-                df = df.dropna().sort_values("datetime").reset_index(drop=True)
-                if len(df) >= 30:
-                    return df, f"TwelveData#{idx} ({SYMBOL_TD})"
-        except Exception as exc:
-            print(f"[WARN] TwelveData key #{idx} failed: {exc}")
-            continue
+    with requests.Session() as session:
+        for idx, key in enumerate(keys, start=1):
+            params = {
+                "symbol": SYMBOL_TD,
+                "interval": INTERVAL_TD,
+                "outputsize": outputsize,
+                "timezone": "UTC",
+                "apikey": key,
+            }
+            try:
+                resp = session.get(url, params=params, timeout=20)
+                if resp.status_code == 429:
+                    print(f"[WARN] TwelveData key #{idx} hit HTTP 429 rate limit; rotating.")
+                    continue
+                resp.raise_for_status()
+                data: dict[str, Any] = resp.json()
+
+                if data.get("status") != "ok" or not isinstance(data.get("values"), list):
+                    err_code = data.get("code", "N/A")
+                    err_msg = data.get("message", "invalid response")
+                    print(f"[WARN] TwelveData key #{idx} rejected ({err_code}): {err_msg}")
+                    continue
+
+                df = _normalize_ohlc_df(pd.DataFrame(data["values"]))
+                if len(df) < MIN_CANDLES_TD:
+                    print(f"[WARN] TwelveData key #{idx} returned too few candles ({len(df)}).")
+                    continue
+
+                return df, f"TwelveData#{idx} ({SYMBOL_TD})"
+            except requests.RequestException as exc:
+                print(f"[WARN] TwelveData key #{idx} network/HTTP error: {exc}")
+                time.sleep(0.5)
+            except ValueError as exc:
+                print(f"[WARN] TwelveData key #{idx} JSON decode error: {exc}")
+            except Exception as exc:
+                print(f"[WARN] TwelveData key #{idx} unexpected error: {exc}")
+
     return None, None
 
 
 def fetch_yfinance_m15() -> tuple[pd.DataFrame | None, str | None]:
     try:
-        df = yf.download(SYMBOL_YF, period="5d", interval="15m", progress=False, auto_adjust=False)
+        df = yf.download(
+            SYMBOL_YF,
+            period="5d",
+            interval="15m",
+            progress=False,
+            auto_adjust=False,
+            threads=False,
+        )
         if df is None or df.empty:
+            print("[WARN] yfinance returned empty dataframe.")
             return None, None
+
         if isinstance(df.columns, pd.MultiIndex):
-            df.columns = [c[0].lower() for c in df.columns]
+            df.columns = [str(c[0]).lower().strip() for c in df.columns]
         else:
-            df.columns = [str(c).lower() for c in df.columns]
+            df.columns = [str(c).lower().strip() for c in df.columns]
+
         df = df.reset_index()
-        time_col = "datetime" if "datetime" in df.columns else "date"
-        df["datetime"] = pd.to_datetime(df[time_col], utc=True)
-        df = df[["datetime", "open", "high", "low", "close"]].dropna()
-        df = df.sort_values("datetime").reset_index(drop=True)
+        time_col = next((c for c in ("datetime", "date", "index") if c in df.columns), None)
+        if time_col is None:
+            print("[WARN] yfinance missing datetime column.")
+            return None, None
+
+        df = df.rename(columns={time_col: "datetime"})
+        required = {"datetime", "open", "high", "low", "close"}
+        if not required.issubset(df.columns):
+            print(f"[WARN] yfinance missing OHLC columns: {required - set(df.columns)}")
+            return None, None
+
+        df = _normalize_ohlc_df(df[list(required)])
+        if len(df) < MIN_CANDLES_CALC:
+            print(f"[WARN] yfinance returned too few candles ({len(df)}).")
+            return None, None
+
         return df, f"yfinance ({SYMBOL_YF})"
     except Exception as exc:
         print(f"[WARN] yfinance fallback failed: {exc}")
@@ -105,63 +179,124 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
         ],
         axis=1,
     ).max(axis=1)
-    out["atr"] = tr.ewm(alpha=1 / ATR_PERIOD, adjust=False).mean()
+    out["atr"] = tr.ewm(alpha=1.0 / ATR_PERIOD, adjust=False).mean()
     return out
 
 
-def load_state() -> dict:
+def load_state() -> dict[str, Any]:
     if STATE_FILE.exists():
         try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                active = raw.get("active_trade")
+                if active is not None and not isinstance(active, dict):
+                    active = None
+                return {"active_trade": active}
+        except Exception as exc:
+            print(f"[WARN] Failed to parse state file, resetting: {exc}")
     return {"active_trade": None}
 
 
-def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+def save_state(state: dict[str, Any]) -> None:
+    if STATE_FILE.parent and str(STATE_FILE.parent) != ".":
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp")
+    payload = json.dumps(state, ensure_ascii=False, indent=2)
+    tmp_file.write_text(payload, encoding="utf-8")
+    os.replace(tmp_file, STATE_FILE)
+
+
+def _parse_msg_id(raw_msg_id: Any) -> int | None:
+    if raw_msg_id is None or isinstance(raw_msg_id, bool):
+        return None
+    try:
+        val = int(raw_msg_id)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _post_telegram(payload: dict[str, Any]) -> tuple[bool, int | None, str]:
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json=payload,
+            timeout=20,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("ok"):
+            msg_id = _parse_msg_id(data.get("result", {}).get("message_id"))
+            return True, msg_id, ""
+        return False, None, str(data.get("description", "unknown telegram error"))
+    except Exception as exc:
+        return False, None, str(exc)
 
 
 def send_telegram(text: str, reply_to_message_id: int | None = None) -> int | None:
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("[INFO] Telegram env vars missing; printing message:\n" + text)
         return None
-    payload = {
+
+    payload: dict[str, Any] = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
     }
-    if reply_to_message_id is not None:
-        payload["reply_to_message_id"] = reply_to_message_id
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            json=payload,
-            timeout=20,
-        )
-        data = r.json()
-        if data.get("ok"):
-            return data["result"]["message_id"]
-    except Exception as exc:
-        print(f"[WARN] Telegram send failed: {exc}")
+    valid_reply_id = _parse_msg_id(reply_to_message_id)
+    if valid_reply_id is not None:
+        payload["reply_to_message_id"] = valid_reply_id
+
+    ok, msg_id, err = _post_telegram(payload)
+    if ok:
+        return msg_id
+
+    if valid_reply_id is not None:
+        print(f"[WARN] Telegram reply failed ({err}); retrying without reply_to_message_id.")
+        payload.pop("reply_to_message_id", None)
+        ok2, msg_id2, err2 = _post_telegram(payload)
+        if ok2:
+            return msg_id2
+        print(f"[WARN] Telegram fallback send failed: {err2}")
+        return None
+
+    print(f"[WARN] Telegram send failed: {err}")
     return None
 
 
-def evaluate_active_trade(trade: dict, df: pd.DataFrame, source_label: str) -> tuple[dict | None, bool]:
+def evaluate_active_trade(
+    trade: dict[str, Any], df: pd.DataFrame, source_label: str
+) -> tuple[dict[str, Any] | None, bool]:
     latest = df.iloc[-1]
     candle_time = latest["datetime"]
-    high = float(latest["high"])
-    low = float(latest["low"])
-    close = float(latest["close"])
+    high = _safe_float(latest["high"])
+    low = _safe_float(latest["low"])
+    close = _safe_float(latest["close"])
 
-    bars_held = int(trade.get("bars_held", 0)) + 1
+    if high is None or low is None or close is None or close <= 0:
+        print("[WARN] Invalid OHLC values in latest candle; skipping active trade evaluation.")
+        return trade, False
+
+    prev_source = str(trade.get("source") or "")
+    if prev_source and prev_source != source_label:
+        print(f"[WARN] Source changed during active trade: '{prev_source}' -> '{source_label}'")
+
+    try:
+        bars_held = int(trade.get("bars_held", 0)) + 1
+    except (TypeError, ValueError):
+        bars_held = 1
     trade["bars_held"] = bars_held
 
-    side = trade["side"]
-    sl = float(trade["sl"])
-    tp = float(trade["tp"])
-    msg_id = trade.get("message_id")
+    side = str(trade.get("side", "BUY")).upper()
+    entry = _safe_float(trade.get("entry"), close)
+    sl = _safe_float(trade.get("sl"))
+    tp = _safe_float(trade.get("tp"))
+    if sl is None or tp is None:
+        print("[WARN] Active trade missing valid SL/TP; keeping state without closing.")
+        return trade, False
 
-    reason = None
+    msg_id = _parse_msg_id(trade.get("message_id"))
+
+    reason: str | None = None
     exit_price = close
 
     if side == "BUY":
@@ -187,71 +322,89 @@ def evaluate_active_trade(trade: dict, df: pd.DataFrame, source_label: str) -> t
         msg = (
             f"📌 إغلاق صفقة ({reason}) — ذهب M15\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"الاتجاه: {side} | الدخول: {trade['entry']}\n"
+            f"الاتجاه: {side} | الدخول: {entry}\n"
             f"سعر الخروج: {round(exit_price, 3)}\n"
             f"عدد الشمعات: {bars_held}/{MAX_HOLD}\n"
             f"المصدر: {source_label}\n"
             f"🗓️ {candle_time.strftime('%Y-%m-%d %H:%M UTC')}"
         )
-        send_telegram(msg, reply_to_message_id=msg_id)
+        sent_id = send_telegram(msg, reply_to_message_id=msg_id)
+        if sent_id is None and TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
+            print(f"[WARN] Trade close ({reason}) could not be confirmed on Telegram; closing state anyway.")
         return None, True
 
     return trade, False
 
 
-def main() -> None:
+def main() -> int:
     df, source = fetch_twelvedata_m15(outputsize=120)
     if df is None:
         df, source = fetch_yfinance_m15()
-    if df is None or len(df) < 20:
-        print("[ERROR] No market data available.")
-        return
+    if df is None or len(df) < MIN_CANDLES_CALC:
+        print("[ERROR] No valid market data available from any provider.")
+        return 1
 
     df = compute_indicators(df)
     state = load_state()
     active_trade = state.get("active_trade")
 
-    if active_trade:
+    if isinstance(active_trade, dict):
         updated, closed = evaluate_active_trade(active_trade, df, source or "unknown")
-        if closed:
-            state["active_trade"] = None
-        else:
-            state["active_trade"] = updated
+        state["active_trade"] = None if closed else updated
         save_state(state)
         print("skipping new signal — active trade tracked")
-        return
+        return 0
 
     prev = df.iloc[-2]
     curr = df.iloc[-1]
 
-    bull_cross = prev["ema_fast"] <= prev["ema_slow"] and curr["ema_fast"] > curr["ema_slow"]
-    bear_cross = prev["ema_fast"] >= prev["ema_slow"] and curr["ema_fast"] < curr["ema_slow"]
+    vals = [
+        _safe_float(prev["ema_fast"]),
+        _safe_float(prev["ema_slow"]),
+        _safe_float(curr["ema_fast"]),
+        _safe_float(curr["ema_slow"]),
+        _safe_float(curr["close"]),
+        _safe_float(curr["atr"]),
+    ]
+    if any(v is None for v in vals):
+        print("[WARN] Indicator, ATR, or close values contain NaN/Inf; skipping run.")
+        return 0
+
+    prev_fast, prev_slow, curr_fast, curr_slow, entry, atr = vals
+    assert prev_fast is not None and prev_slow is not None
+    assert curr_fast is not None and curr_slow is not None
+    assert entry is not None and atr is not None
+
+    bull_cross = bool(prev_fast <= prev_slow and curr_fast > curr_slow)
+    bear_cross = bool(prev_fast >= prev_slow and curr_fast < curr_slow)
 
     if not (bull_cross or bear_cross):
         print(f"[OK] Checked {source} at {curr['datetime']} — no crossover.")
-        return
+        return 0
 
     side = "BUY" if bull_cross else "SELL"
-    entry = float(curr["close"])
-    atr = float(curr["atr"])
-    if np.isnan(atr) or atr <= 0:
-        print("[WARN] Invalid ATR; skipping signal.")
-        return
+    if atr <= 0 or entry <= 0:
+        print("[WARN] Invalid ATR or entry price; skipping signal.")
+        return 0
 
     sl = entry - SL_ATR * atr if side == "BUY" else entry + SL_ATR * atr
     tp = entry + TP_ATR * atr if side == "BUY" else entry - TP_ATR * atr
 
     now_utc = pd.Timestamp.now(tz="UTC")
-    age_min = (now_utc - curr["datetime"]).total_seconds() / 60.0
+    age_min = max(0.0, (now_utc - curr["datetime"]).total_seconds() / 60.0)
 
     icon = "🟩" if side == "BUY" else "🟥"
     label = "شراء" if side == "BUY" else "بيع"
+    entry_r = round(entry, 3)
+    sl_r = round(sl, 3)
+    tp_r = round(tp, 3)
+
     msg = (
         f"{icon} إشارة {label} — ذهب M15\n"
         f"━━━━━━━━━━━━━━━\n"
-        f"📍 سعر الدخول: {round(entry, 3)}\n"
-        f"🔴 وقف الخسارة (SL): {round(sl, 3)}\n"
-        f"🟢 الهدف (TP): {round(tp, 3)}\n"
+        f"📍 سعر الدخول: {entry_r}\n"
+        f"🔴 وقف الخسارة (SL): {sl_r}\n"
+        f"🟢 الهدف (TP): {tp_r}\n"
         f"━━━━━━━━━━━━━━━\n"
         f"📊 المصدر: {source} | الرتبة: 9142\n"
         f"⏳ الحد الزمني: {MAX_HOLD} شمعات\n"
@@ -259,18 +412,23 @@ def main() -> None:
     )
 
     msg_id = send_telegram(msg)
+    if msg_id is None and TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
+        print("[WARN] Signal Telegram delivery failed; state still updated to avoid duplicate spam.")
+
     state["active_trade"] = {
         "side": side,
-        "entry": round(entry, 3),
-        "sl": round(sl, 3),
-        "tp": round(tp, 3),
+        "entry": entry_r,
+        "sl": sl_r,
+        "tp": tp_r,
         "bars_held": 0,
         "message_id": msg_id,
         "source": source,
+        "telegram_sent": msg_id is not None,
     }
     save_state(state)
     print(f"[OK] Signal sent ({side}) from {source}.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
