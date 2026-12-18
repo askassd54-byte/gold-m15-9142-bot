@@ -1,12 +1,14 @@
 name: Run Gold XAU/USD M15 Rank 9142 Bot
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: gold-m15-rank9142-bot
+  cancel-in-progress: false
 
 jobs:
   run-bot:
@@ -15,6 +17,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -36,5 +40,11 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add -A
-          git diff --staged --quiet || (git commit -m "Update bot state" && git push)
+          git add state_gold_m15_rank9142.json
+          if git diff --staged --quiet; then
+            echo "No state changes to commit."
+          else
+            git pull --rebase origin main || true
+            git commit -m "Update bot state"
+            git push
+          fi
