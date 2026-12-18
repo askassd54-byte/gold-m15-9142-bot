@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,9 @@ ATR_PERIOD = 7
 SL_ATR = 1.0
 TP_ATR = 2.2
 MAX_HOLD = 10
+
+# الحد الأقصى لعمر الشمعة بالدقائق قبل اعتبار الإشارة متأخرة ورفض إرسالها
+MAX_CANDLE_AGE_MINUTES = 25
 
 # الوضع الطبيعي: لا يرسل إلا عند تحقق إشارة حقيقية جديدة على أحدث شمعة
 FORCE_TEST_SIGNAL = False
@@ -38,6 +42,9 @@ def fetch_gold_m15() -> tuple[str, pd.DataFrame]:
             raw.columns = raw.columns.get_level_values(0)
         df = raw[["Open", "High", "Low", "Close"]].dropna().copy()
         if len(df) >= 60:
+            idx = pd.to_datetime(df.index, utc=True)
+            df.index = idx
+            df = df.sort_index()
             return sym, df
     raise RuntimeError("Could not fetch sufficient M15 data for Gold from yfinance.")
 
@@ -99,7 +106,13 @@ def evaluate_rank_9142(sym: str, df: pd.DataFrame) -> dict:
     prev_diff = diff[idx - 1]
     curr_diff = diff[idx]
 
-    candle_ts = str(df.index[idx])
+    candle_dt = df.index[idx].to_pydatetime()
+    if candle_dt.tzinfo is None:
+        candle_dt = candle_dt.replace(tzinfo=timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+    age_minutes = (now_utc - candle_dt).total_seconds() / 60.0
+
+    candle_ts = candle_dt.strftime("%Y-%m-%d %H:%M UTC")
     entry = float(close[idx])
     curr_atr = float(atr[idx]) if not np.isnan(atr[idx]) else 0.0
 
@@ -119,6 +132,7 @@ def evaluate_rank_9142(sym: str, df: pd.DataFrame) -> dict:
     return {
         "symbol": sym,
         "candle_time": candle_ts,
+        "age_minutes": round(age_minutes, 1),
         "price": round(entry, 2),
         "atr": round(curr_atr, 2),
         "signal": signal,
@@ -136,15 +150,15 @@ def main() -> None:
 
     print(
         f"[CHECK] Sym={res['symbol']} | TF=M15 | Rank=9142 (EMA {FAST_EMA}/{SLOW_EMA}, ATR {ATR_PERIOD}) | "
-        f"Candle={res['candle_time']} | Close={res['price']} | ATR={res['atr']} | "
-        f"Diff={res['diff']} | Signal={res['signal']}"
+        f"Candle={res['candle_time']} | Age={res['age_minutes']}m | Close={res['price']} | "
+        f"ATR={res['atr']} | Diff={res['diff']} | Signal={res['signal']}"
     )
 
     if FORCE_TEST_SIGNAL:
         test_msg = (
             f"<b>Gold XAU/USD M15 — TEST SIGNAL</b>\n"
             f"<b>Source:</b> {res['symbol']}\n"
-            f"<b>Candle:</b> {res['candle_time']}\n"
+            f"<b>Candle:</b> {res['candle_time']} (age: {res['age_minutes']}m)\n"
             f"<b>Price:</b> {res['price']}\n"
             f"<b>ATR:</b> {res['atr']}\n"
             f"<b>Status:</b> Telegram delivery test OK"
@@ -154,6 +168,13 @@ def main() -> None:
 
     signal = res["signal"]
     if signal in ("BUY", "SELL"):
+        if res["age_minutes"] > MAX_CANDLE_AGE_MINUTES or res["age_minutes"] < -5:
+            print(
+                f"[SKIP] Stale or invalid candle ({res['age_minutes']}m > {MAX_CANDLE_AGE_MINUTES}m). "
+                f"Signal {signal} not sent."
+            )
+            return
+
         signal_key = f"{res['candle_time']}_{signal}"
         if state.get("last_signal_key") == signal_key:
             print(f"[SKIP] Signal already sent for {signal_key}.")
@@ -162,8 +183,8 @@ def main() -> None:
         msg = (
             f"<b>Gold XAU/USD M15 — Rank 9142</b>\n"
             f"<b>Direction:</b> {signal}\n"
-            f"<b>Source:</b> {res['symbol']}\n"
-            f"<b>Candle:</b> {res['candle_time']}\n"
+            f"<b>Source:</b> {res['symbol']} (approx. feed, verify broker price)\n"
+            f"<b>Candle:</b> {res['candle_time']} (age: {res['age_minutes']}m)\n"
             f"<b>Entry (approx):</b> {res['price']}\n"
             f"<b>SL ({SL_ATR}x ATR):</b> {res['sl']}\n"
             f"<b>TP ({TP_ATR}x ATR):</b> {res['tp']}\n"
