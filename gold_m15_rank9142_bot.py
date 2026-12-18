@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
+from typing import Any
 import numpy as np
 import pandas as pd
 import requests
@@ -10,7 +12,7 @@ import yfinance as yf
 GOLD_CANDIDATES = ["GC=F", "XAUUSD=X"]
 STATE_FILE = Path("state_gold_m15_rank9142.json")
 
-# إعدادات الاستراتيجية الفائزة: rank_idx = 9142 (FAST_EMA_CROSS)
+# إعدادات الاستراتيجية الفائزة: rank_idx = 9142 (FAST_EMA_CROSS) — ممنوع تعديلها
 FAST_EMA = 5
 SLOW_EMA = 15
 ATR_PERIOD = 7
@@ -23,6 +25,23 @@ MAX_CANDLE_AGE_MINUTES = 25
 
 # الوضع الطبيعي: لا يرسل إلا عند تحقق إشارة حقيقية جديدة على أحدث شمعة
 FORCE_TEST_SIGNAL = False
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def get_env_config() -> tuple[str, str]:
@@ -40,12 +59,16 @@ def fetch_gold_m15() -> tuple[str, pd.DataFrame]:
             continue
         if isinstance(raw.columns, pd.MultiIndex):
             raw.columns = raw.columns.get_level_values(0)
-        df = raw[["Open", "High", "Low", "Close"]].dropna().copy()
+        required_cols = ["Open", "High", "Low", "Close"]
+        if not all(col in raw.columns for col in required_cols):
+            continue
+        df = raw[required_cols].dropna().copy()
         if len(df) >= 60:
             idx = pd.to_datetime(df.index, utc=True)
             df.index = idx
-            df = df.sort_index()
-            return sym, df
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+            if len(df) >= 60:
+                return sym, df
     raise RuntimeError("Could not fetch sufficient M15 data for Gold from yfinance.")
 
 
@@ -63,36 +86,251 @@ def compute_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: in
     return np.asarray(atr, dtype=float)
 
 
-def load_state() -> dict:
+def load_state() -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "last_signal_key": None,
+        "active_trade": None,
+    }
     if STATE_FILE.exists():
         try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                last_key = data.get("last_signal_key")
+                default_state["last_signal_key"] = str(last_key) if isinstance(last_key, str) else None
+                active = data.get("active_trade")
+                default_state["active_trade"] = active if isinstance(active, dict) else None
+                return default_state
         except Exception as exc:
             print(f"[WARN] Could not read state file: {exc}")
-    return {"last_signal_key": None}
+    return default_state
 
 
-def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+def save_state(state: dict[str, Any]) -> None:
+    tmp_file = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp")
+    content = json.dumps(state, indent=2, ensure_ascii=False)
+    try:
+        tmp_file.write_text(content, encoding="utf-8")
+        os.replace(tmp_file, STATE_FILE)
+    except Exception:
+        if tmp_file.exists():
+            try:
+                tmp_file.unlink()
+            except OSError:
+                pass
+        raise
 
 
-def send_telegram_message(token: str, chat_id: str, text: str) -> bool:
+def send_telegram_message(
+    token: str,
+    chat_id: str,
+    text: str,
+    reply_to_message_id: int | None = None,
+) -> tuple[bool, int | None]:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
+    payload: dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
-    response = requests.post(url, json=payload, timeout=20)
+    if reply_to_message_id is not None:
+        payload["reply_to_message_id"] = reply_to_message_id
+        payload["allow_sending_without_reply"] = True
+
+    try:
+        response = requests.post(url, json=payload, timeout=20)
+    except Exception as exc:
+        print(f"[ERROR] Telegram request failed: {exc}")
+        return False, None
+
     if not response.ok:
         print(f"[ERROR] Telegram API failed ({response.status_code}): {response.text}")
-        return False
-    print("[OK] Telegram message sent successfully.")
-    return True
+        return False, None
+
+    message_id: int | None = None
+    try:
+        data = response.json()
+        result = data.get("result") if isinstance(data, dict) else None
+        if isinstance(result, dict):
+            message_id = _safe_int(result.get("message_id"))
+    except Exception as exc:
+        print(f"[WARN] Could not parse Telegram message_id: {exc}")
+
+    print(f"[OK] Telegram message sent successfully (message_id={message_id}).")
+    return True, message_id
 
 
-def evaluate_rank_9142(sym: str, df: pd.DataFrame) -> dict:
+def format_signal_card(res: dict[str, Any]) -> str:
+    signal = str(res["signal"])
+    if signal == "BUY":
+        header = "🟩 <b>إشارة شراء — ذهب M15</b>"
+    else:
+        header = "🟥 <b>إشارة بيع — ذهب M15</b>"
+
+    age_str = f" (عمرها {res['age_minutes']} د)" if "age_minutes" in res else ""
+    return (
+        f"{header}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"📍 <b>سعر الدخول:</b> <code>{res['price']}</code>\n"
+        f"🔴 <b>وقف الخسارة (SL):</b> <code>{res['sl']}</code>\n"
+        f"🟢 <b>الهدف (TP):</b> <code>{res['tp']}</code>\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"📊 <b>المصدر:</b> {res['symbol']} | <b>الرتبة:</b> 9142\n"
+        f"⏳ <b>الحد الزمني:</b> {MAX_HOLD} شمعات\n"
+        f"🗓️ <code>{res['candle_time']}</code>{age_str}"
+    )
+
+
+def format_trade_update_reply(
+    trade: dict[str, Any],
+    outcome: str,
+    exit_price: float,
+    candle_ts: str,
+    bars_held: int,
+    max_hold: int,
+) -> str:
+    direction = str(trade.get("direction", "")).upper()
+    entry = _safe_float(trade.get("entry"), 0.0)
+    diff_points = (exit_price - entry) if direction == "BUY" else (entry - exit_price)
+    sign = "+" if diff_points >= 0 else ""
+
+    if outcome == "TP_HIT":
+        badge = "🟢 <b>نتيجة الإشارة: ربح — تم ضرب الهدف (TP)</b>"
+    elif outcome == "SL_HIT":
+        badge = "🔴 <b>نتيجة الإشارة: خسارة — تم ضرب الستوب (SL)</b>"
+    else:
+        badge = "⚪ <b>نتيجة الإشارة: إغلاق زمني (انتهت المدة)</b>"
+
+    return (
+        f"{badge}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"📌 <b>الاتجاه:</b> {direction}\n"
+        f"📍 <b>الدخول:</b> <code>{entry}</code>\n"
+        f"🏁 <b>سعر الإغلاق/اللمس:</b> <code>{round(exit_price, 2)}</code>\n"
+        f"📈 <b>الفرق التقريبي:</b> <code>{sign}{round(diff_points, 2)}</code>\n"
+        f"⏳ <b>الشموع المنقضية:</b> {bars_held}/{max_hold}\n"
+        f"🗓️ <code>{candle_ts}</code>"
+    )
+
+
+def monitor_active_trade(
+    token: str,
+    chat_id: str,
+    state: dict[str, Any],
+    df: pd.DataFrame,
+) -> None:
+    trade = state.get("active_trade")
+    if not isinstance(trade, dict):
+        return
+
+    entry_candle_ts = str(trade.get("candle_time", ""))
+    direction = str(trade.get("direction", "")).upper()
+    entry = _safe_float(trade.get("entry"), -1.0)
+    sl_price = _safe_float(trade.get("sl"), -1.0)
+    tp_price = _safe_float(trade.get("tp"), -1.0)
+    max_hold = _safe_int(trade.get("max_hold"))
+    if max_hold is None or max_hold <= 0:
+        max_hold = MAX_HOLD
+    reply_to_id = _safe_int(trade.get("message_id"))
+
+    if direction not in ("BUY", "SELL") or entry <= 0 or sl_price <= 0 or tp_price <= 0:
+        print("[WARN] Invalid active_trade data; clearing state.")
+        state["active_trade"] = None
+        save_state(state)
+        return
+
+    subsequent_rows: list[tuple[str, float, float, float]] = []
+    found_entry = False
+    for ts_idx, row in df.iterrows():
+        ts_str = ts_idx.to_pydatetime().strftime("%Y-%m-%d %H:%M UTC")
+        if not found_entry:
+            if ts_str == entry_candle_ts:
+                found_entry = True
+            continue
+        subsequent_rows.append(
+            (
+                ts_str,
+                _safe_float(row["High"]),
+                _safe_float(row["Low"]),
+                _safe_float(row["Close"]),
+            )
+        )
+
+    if not found_entry:
+        print(f"[WARN] Entry candle {entry_candle_ts} not in current window; keeping trade open.")
+        return
+
+    if not subsequent_rows:
+        print("[INFO] Active trade waiting for new closed candles.")
+        return
+
+    bars_held = 0
+    for ts_str, high_val, low_val, close_val in subsequent_rows:
+        bars_held += 1
+        outcome: str | None = None
+        exit_price = close_val
+
+        if direction == "BUY":
+            hit_sl = low_val <= sl_price
+            hit_tp = high_val >= tp_price
+            if hit_sl and hit_tp:
+                if abs(entry - sl_price) <= abs(tp_price - entry):
+                    outcome, exit_price = "SL_HIT", sl_price
+                else:
+                    outcome, exit_price = "TP_HIT", tp_price
+            elif hit_sl:
+                outcome, exit_price = "SL_HIT", sl_price
+            elif hit_tp:
+                outcome, exit_price = "TP_HIT", tp_price
+        else:
+            hit_sl = high_val >= sl_price
+            hit_tp = low_val <= tp_price
+            if hit_sl and hit_tp:
+                if abs(sl_price - entry) <= abs(entry - tp_price):
+                    outcome, exit_price = "SL_HIT", sl_price
+                else:
+                    outcome, exit_price = "TP_HIT", tp_price
+            elif hit_sl:
+                outcome, exit_price = "SL_HIT", sl_price
+            elif hit_tp:
+                outcome, exit_price = "TP_HIT", tp_price
+
+        if outcome is None and bars_held >= max_hold:
+            outcome, exit_price = "TIME_EXIT", close_val
+
+        if outcome is not None:
+            reply_text = format_trade_update_reply(
+                trade=trade,
+                outcome=outcome,
+                exit_price=exit_price,
+                candle_ts=ts_str,
+                bars_held=bars_held,
+                max_hold=max_hold,
+            )
+            sent, _ = send_telegram_message(
+                token=token,
+                chat_id=chat_id,
+                text=reply_text,
+                reply_to_message_id=reply_to_id,
+            )
+            if not sent and reply_to_id is not None:
+                print("[WARN] Reply failed; retrying as standalone message.")
+                sent, _ = send_telegram_message(
+                    token=token,
+                    chat_id=chat_id,
+                    text=reply_text,
+                    reply_to_message_id=None,
+                )
+            if sent:
+                state["active_trade"] = None
+                save_state(state)
+                print(f"[TRADE_CLOSED] outcome={outcome} bars_held={bars_held} candle={ts_str}")
+            return
+
+    print(f"[INFO] Active trade still open ({direction}, bars_held={bars_held}/{max_hold}).")
+
+
+def evaluate_rank_9142(sym: str, df: pd.DataFrame) -> dict[str, Any]:
     close = df["Close"].to_numpy(dtype=float)
     high = df["High"].to_numpy(dtype=float)
     low = df["Low"].to_numpy(dtype=float)
@@ -166,6 +404,12 @@ def main() -> None:
         send_telegram_message(token, chat_id, test_msg)
         return
 
+    monitor_active_trade(token, chat_id, state, df)
+
+    if state.get("active_trade") is not None:
+        print("[SKIP] An active trade is currently being monitored; skipping new signal.")
+        return
+
     signal = res["signal"]
     if signal in ("BUY", "SELL"):
         if res["age_minutes"] > MAX_CANDLE_AGE_MINUTES or res["age_minutes"] < -5:
@@ -180,18 +424,20 @@ def main() -> None:
             print(f"[SKIP] Signal already sent for {signal_key}.")
             return
 
-        msg = (
-            f"<b>Gold XAU/USD M15 — Rank 9142</b>\n"
-            f"<b>Direction:</b> {signal}\n"
-            f"<b>Source:</b> {res['symbol']} (approx. feed, verify broker price)\n"
-            f"<b>Candle:</b> {res['candle_time']} (age: {res['age_minutes']}m)\n"
-            f"<b>Entry (approx):</b> {res['price']}\n"
-            f"<b>SL ({SL_ATR}x ATR):</b> {res['sl']}\n"
-            f"<b>TP ({TP_ATR}x ATR):</b> {res['tp']}\n"
-            f"<b>Max Hold:</b> {MAX_HOLD} candles"
-        )
-        if send_telegram_message(token, chat_id, msg):
+        msg = format_signal_card(res)
+        sent, message_id = send_telegram_message(token, chat_id, msg)
+        if sent:
             state["last_signal_key"] = signal_key
+            state["active_trade"] = {
+                "message_id": message_id,
+                "direction": signal,
+                "symbol": res["symbol"],
+                "candle_time": res["candle_time"],
+                "entry": res["price"],
+                "sl": res["sl"],
+                "tp": res["tp"],
+                "max_hold": MAX_HOLD,
+            }
             save_state(state)
     else:
         print("[INFO] No new EMA crossover signal on latest candle.")
