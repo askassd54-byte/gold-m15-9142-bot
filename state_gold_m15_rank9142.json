@@ -1,3 +1,13 @@
 {
-  "last_signal_key": "2026-12-18 08:15:00-05:00_SELL"
+  "last_signal_key": "2026-12-18 16:30 UTC_BUY",
+  "active_trade": {
+    "message_id": 8,
+    "direction": "BUY",
+    "symbol": "GC=F",
+    "candle_time": "2026-12-18 16:30 UTC",
+    "entry": 3666.4,
+    "sl": 3657.87,
+    "tp": 3685.17,
+    "max_hold": 10
+  }
 }
