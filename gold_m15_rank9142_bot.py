@@ -4,7 +4,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -283,8 +283,8 @@ def send_telegram(text: str, reply_to_message_id: int | None = None) -> int | No
 
 def get_market_guard_status(now_local: datetime) -> tuple[bool, str]:
     """
-    إغلاق السوق: 00:00 من يوم السبت أو الأحد (أو بعد منتصف الليل في عطلة نهاية الأسبوع).
-    افتتاح السوق: الاثنين الساعة 08:00 صباحاً بالتوقيت المحلي.
+    إغلاق السوق: عطلة نهاية الأسبوع (السبت والأحد) والإثنين قبل 08:00 بالتوقيت المحلي.
+    افتتاح السوق: الإثنين الساعة 08:00 صباحاً بالتوقيت المحلي.
     weekday(): 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
     """
     wd = now_local.weekday()
@@ -295,6 +295,12 @@ def get_market_guard_status(now_local: datetime) -> tuple[bool, str]:
     return False, "open"
 
 
+def _compute_weekend_cycle_id(now_local: datetime) -> str:
+    offset_days = (now_local.weekday() - 5) % 7
+    sat_date = now_local.date() - timedelta(days=offset_days)
+    return sat_date.isoformat()
+
+
 def handle_market_guard(state: dict[str, Any], now_local: datetime) -> bool:
     """يرجع True إذا كان البوت محظوراً حالياً ويجب إيقاف التداول."""
     is_closed, reason = get_market_guard_status(now_local)
@@ -303,10 +309,7 @@ def handle_market_guard(state: dict[str, Any], now_local: datetime) -> bool:
     if is_closed:
         cycle_id = state.get("weekend_cycle_id")
         if not cycle_id:
-            # ربط الدورة بيوم السبت الموافق لهذه العطلة
-            days_to_sat = (5 - now_local.weekday()) % 7
-            sat_date = (now_local.date() - pd.Timedelta(days=(now_local.weekday() - 5) % 7)) if now_local.weekday() != 5 else now_local.date()
-            cycle_id = sat_date.isoformat()
+            cycle_id = _compute_weekend_cycle_id(now_local)
             state["weekend_cycle_id"] = cycle_id
 
         if not state.get("market_closed_notified", False):
@@ -317,14 +320,14 @@ def handle_market_guard(state: dict[str, Any], now_local: datetime) -> bool:
                 f"الزوج: {SYMBOL_TD}\n"
                 f"🗓️ {stamp} ({LOCAL_TZ.key})"
             )
-            send_telegram(msg)
-            state["market_closed_notified"] = True
-            state["market_opened_notified"] = False
+            sent_id = send_telegram(msg)
+            if sent_id is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+                state["market_closed_notified"] = True
+                state["market_opened_notified"] = False
             save_state(state)
         print(f"[GUARD] Market closed ({reason}) at {stamp} — skipping signals.")
         return True
 
-    # السوق مفتوح: إذا كنا قادمين من عطلة نهاية الأسبوع ولم تُرسل رسالة الافتتاح بعد
     if state.get("market_closed_notified", False) and not state.get("market_opened_notified", False):
         msg = (
             f"🟢 افتتاح سوق موفق — ذهب M15\n"
@@ -333,10 +336,11 @@ def handle_market_guard(state: dict[str, Any], now_local: datetime) -> bool:
             f"الزوج: {SYMBOL_TD} | الفريم: M15\n"
             f"🗓️ {stamp} ({LOCAL_TZ.key})"
         )
-        send_telegram(msg)
-        state["market_opened_notified"] = True
-        state["market_closed_notified"] = False
-        state["weekend_cycle_id"] = None
+        sent_id = send_telegram(msg)
+        if sent_id is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+            state["market_opened_notified"] = True
+            state["market_closed_notified"] = False
+            state["weekend_cycle_id"] = None
         save_state(state)
 
     return False
