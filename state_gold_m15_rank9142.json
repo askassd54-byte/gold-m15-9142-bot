@@ -8,5 +8,8 @@
     "message_id": 22,
     "source": "TwelveData#1 (XAU/USD)",
     "telegram_sent": true
-  }
+  },
+  "market_closed_notified": true,
+  "market_opened_notified": false,
+  "weekend_cycle_id": "2026-12-19"
 }
