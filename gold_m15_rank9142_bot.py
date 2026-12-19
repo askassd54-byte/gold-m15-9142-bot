@@ -4,8 +4,10 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -24,6 +26,11 @@ TP_ATR = 2.2
 MAX_HOLD = 10
 MIN_CANDLES_TD = 30
 MIN_CANDLES_CALC = 20
+
+# إعدادات حارس إجازة السوق (التوقيت المحلي: 00:00 إغلاق -> الاثنين 08:00 افتتاح)
+LOCAL_TZ = ZoneInfo(os.getenv("MARKET_TZ", "Asia/Hebron"))
+MARKET_OPEN_HOUR = 8
+MARKET_OPEN_MINUTE = 0
 
 # مفتاح Twelve Data المضمّن للتجربة (الأولوية تبقى لمتغيرات البيئة)
 EMBEDDED_TD_KEY = "5d43d790ef114a7994876c0829e9fe4a"
@@ -184,6 +191,12 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_state() -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "active_trade": None,
+        "market_closed_notified": False,
+        "market_opened_notified": False,
+        "weekend_cycle_id": None,
+    }
     if STATE_FILE.exists():
         try:
             raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -191,10 +204,15 @@ def load_state() -> dict[str, Any]:
                 active = raw.get("active_trade")
                 if active is not None and not isinstance(active, dict):
                     active = None
-                return {"active_trade": active}
+                return {
+                    "active_trade": active,
+                    "market_closed_notified": bool(raw.get("market_closed_notified", False)),
+                    "market_opened_notified": bool(raw.get("market_opened_notified", False)),
+                    "weekend_cycle_id": raw.get("weekend_cycle_id"),
+                }
         except Exception as exc:
             print(f"[WARN] Failed to parse state file, resetting: {exc}")
-    return {"active_trade": None}
+    return default_state
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -263,6 +281,98 @@ def send_telegram(text: str, reply_to_message_id: int | None = None) -> int | No
     return None
 
 
+def get_market_guard_status(now_local: datetime) -> tuple[bool, str]:
+    """
+    إغلاق السوق: 00:00 من يوم السبت أو الأحد (أو بعد منتصف الليل في عطلة نهاية الأسبوع).
+    افتتاح السوق: الاثنين الساعة 08:00 صباحاً بالتوقيت المحلي.
+    weekday(): 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri, 5=Sat, 6=Sun
+    """
+    wd = now_local.weekday()
+    if wd in (5, 6):
+        return True, "weekend_closed"
+    if wd == 0 and (now_local.hour, now_local.minute) < (MARKET_OPEN_HOUR, MARKET_OPEN_MINUTE):
+        return True, "monday_pre_open"
+    return False, "open"
+
+
+def handle_market_guard(state: dict[str, Any], now_local: datetime) -> bool:
+    """يرجع True إذا كان البوت محظوراً حالياً ويجب إيقاف التداول."""
+    is_closed, reason = get_market_guard_status(now_local)
+    stamp = now_local.strftime("%Y-%m-%d %H:%M")
+
+    if is_closed:
+        cycle_id = state.get("weekend_cycle_id")
+        if not cycle_id:
+            # ربط الدورة بيوم السبت الموافق لهذه العطلة
+            days_to_sat = (5 - now_local.weekday()) % 7
+            sat_date = (now_local.date() - pd.Timedelta(days=(now_local.weekday() - 5) % 7)) if now_local.weekday() != 5 else now_local.date()
+            cycle_id = sat_date.isoformat()
+            state["weekend_cycle_id"] = cycle_id
+
+        if not state.get("market_closed_notified", False):
+            msg = (
+                f"🔒 تم إغلاق السوق — ذهب M15\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"الحالة: إجازة نهاية الأسبوع (حظر حتى الاثنين 08:00)\n"
+                f"الزوج: {SYMBOL_TD}\n"
+                f"🗓️ {stamp} ({LOCAL_TZ.key})"
+            )
+            send_telegram(msg)
+            state["market_closed_notified"] = True
+            state["market_opened_notified"] = False
+            save_state(state)
+        print(f"[GUARD] Market closed ({reason}) at {stamp} — skipping signals.")
+        return True
+
+    # السوق مفتوح: إذا كنا قادمين من عطلة نهاية الأسبوع ولم تُرسل رسالة الافتتاح بعد
+    if state.get("market_closed_notified", False) and not state.get("market_opened_notified", False):
+        msg = (
+            f"🟢 افتتاح سوق موفق — ذهب M15\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"الحالة: السوق مفتوح وجاهز للمراقبة\n"
+            f"الزوج: {SYMBOL_TD} | الفريم: M15\n"
+            f"🗓️ {stamp} ({LOCAL_TZ.key})"
+        )
+        send_telegram(msg)
+        state["market_opened_notified"] = True
+        state["market_closed_notified"] = False
+        state["weekend_cycle_id"] = None
+        save_state(state)
+
+    return False
+
+
+def format_close_message(
+    reason: str,
+    side: str,
+    entry: float | None,
+    exit_price: float,
+    bars_held: int,
+    source_label: str,
+    candle_time: pd.Timestamp,
+) -> str:
+    if reason == "SL_HIT":
+        header = "❌ للأسف الصفقة خسرت — ذهب M15"
+        result_line = "النتيجة: وقف خسارة (SL_HIT) 🔴"
+    elif reason == "TP_HIT":
+        header = "✅ مبروك الصفقة ربحت — ذهب M15"
+        result_line = "النتيجة: تحقيق الهدف (TP_HIT) 🟢"
+    else:
+        header = "⏱️ انتهى وقت الصفقة — ذهب M15"
+        result_line = f"النتيجة: إغلاق زمني ({bars_held}/{MAX_HOLD}) 🟡"
+
+    return (
+        f"{header}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"الاتجاه: {side} | الدخول: {entry}\n"
+        f"سعر الخروج: {round(exit_price, 3)}\n"
+        f"{result_line}\n"
+        f"عدد الشمعات: {bars_held}/{MAX_HOLD}\n"
+        f"المصدر: {source_label}\n"
+        f"🗓️ {candle_time.strftime('%Y-%m-%d %H:%M UTC')}"
+    )
+
+
 def evaluate_active_trade(
     trade: dict[str, Any], df: pd.DataFrame, source_label: str
 ) -> tuple[dict[str, Any] | None, bool]:
@@ -319,14 +429,14 @@ def evaluate_active_trade(
         exit_price = close
 
     if reason:
-        msg = (
-            f"📌 إغلاق صفقة ({reason}) — ذهب M15\n"
-            f"━━━━━━━━━━━━━━━\n"
-            f"الاتجاه: {side} | الدخول: {entry}\n"
-            f"سعر الخروج: {round(exit_price, 3)}\n"
-            f"عدد الشمعات: {bars_held}/{MAX_HOLD}\n"
-            f"المصدر: {source_label}\n"
-            f"🗓️ {candle_time.strftime('%Y-%m-%d %H:%M UTC')}"
+        msg = format_close_message(
+            reason=reason,
+            side=side,
+            entry=entry,
+            exit_price=exit_price,
+            bars_held=bars_held,
+            source_label=source_label,
+            candle_time=candle_time,
         )
         sent_id = send_telegram(msg, reply_to_message_id=msg_id)
         if sent_id is None and TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
@@ -337,6 +447,12 @@ def evaluate_active_trade(
 
 
 def main() -> int:
+    state = load_state()
+    now_local = datetime.now(LOCAL_TZ)
+
+    if handle_market_guard(state, now_local):
+        return 0
+
     df, source = fetch_twelvedata_m15(outputsize=120)
     if df is None:
         df, source = fetch_yfinance_m15()
@@ -345,7 +461,6 @@ def main() -> int:
         return 1
 
     df = compute_indicators(df)
-    state = load_state()
     active_trade = state.get("active_trade")
 
     if isinstance(active_trade, dict):
