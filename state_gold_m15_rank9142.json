@@ -1,3 +1,12 @@
 {
-  "active_trade": null
+  "active_trade": {
+    "side": "SELL",
+    "entry": 3653.956,
+    "sl": 3654.412,
+    "tp": 3652.953,
+    "bars_held": 0,
+    "message_id": 16,
+    "source": "TwelveData#1 (XAU/USD)",
+    "telegram_sent": true
+  }
 }
