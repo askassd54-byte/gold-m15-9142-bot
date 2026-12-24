@@ -4,7 +4,7 @@
     "entry": 3616.658,
     "sl": 3621.288,
     "tp": 3606.472,
-    "bars_held": 0,
+    "bars_held": 1,
     "message_id": 48,
     "source": "TwelveData#1 (XAU/USD)",
     "telegram_sent": true
