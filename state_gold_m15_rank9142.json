@@ -1,14 +1,5 @@
 {
-  "active_trade": {
-    "side": "SELL",
-    "entry": 3639.666,
-    "sl": 3640.458,
-    "tp": 3637.924,
-    "bars_held": 3,
-    "message_id": 60,
-    "source": "TwelveData#1 (XAU/USD)",
-    "telegram_sent": true
-  },
+  "active_trade": null,
   "market_closed_notified": false,
   "market_opened_notified": true,
   "weekend_cycle_id": null
