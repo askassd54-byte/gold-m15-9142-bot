@@ -1,6 +1,6 @@
 {
   "active_trade": null,
-  "market_closed_notified": false,
-  "market_opened_notified": true,
-  "weekend_cycle_id": null
+  "market_closed_notified": true,
+  "market_opened_notified": false,
+  "weekend_cycle_id": "2026-12-26"
 }
