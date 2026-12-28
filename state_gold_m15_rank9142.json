@@ -1,6 +1,15 @@
 {
-  "active_trade": null,
-  "market_closed_notified": true,
-  "market_opened_notified": false,
-  "weekend_cycle_id": "2026-12-26"
+  "active_trade": {
+    "side": "SELL",
+    "entry": 3605.932,
+    "sl": 3614.81,
+    "tp": 3586.401,
+    "bars_held": 0,
+    "message_id": 74,
+    "source": "TwelveData#1 (XAU/USD)",
+    "telegram_sent": true
+  },
+  "market_closed_notified": false,
+  "market_opened_notified": true,
+  "weekend_cycle_id": null
 }
