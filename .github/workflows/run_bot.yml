@@ -2,6 +2,9 @@ name: Run Gold XAU/USD M15 Rank 9142 Bot
 
 on:
   workflow_dispatch:
+  schedule:
+    # every 15 minutes; GitHub may start the job a few minutes late under load
+    - cron: '*/15 * * * *'
 
 permissions:
   contents: write
@@ -34,6 +37,9 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TWELVEDATA_API_KEYS: ${{ secrets.TWELVEDATA_API_KEYS }}
+          MARKET_TZ: Asia/Hebron
+          DAILY_TZ: Etc/GMT+5
         run: python gold_m15_rank9142_bot.py
 
       - name: Commit updated state if any
