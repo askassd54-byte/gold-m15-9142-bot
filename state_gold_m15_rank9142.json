@@ -9,7 +9,7 @@
     "source": "TwelveData#1 (XAU/USD)",
     "telegram_sent": true
   },
-  "market_closed_notified": false,
-  "market_opened_notified": true,
+  "market_closed_notified": true,
+  "market_opened_notified": false,
   "weekend_cycle_id": null
 }
